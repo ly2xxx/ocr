@@ -8,12 +8,44 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox
 import threading
 import queue
 import os
+import subprocess
 from pathlib import Path
+
+# ── Subprocess interception to monitor and control Tesseract execution ──────
+_original_popen = subprocess.Popen
+_active_procs = []
+_procs_lock = threading.Lock()
+
+def _patched_popen(args, *pargs, **kwargs):
+    is_tesseract = False
+    if isinstance(args, (list, tuple)):
+        is_tesseract = any("tesseract" in str(arg).lower() for arg in args)
+    elif isinstance(args, str):
+        is_tesseract = "tesseract" in args.lower()
+    else:
+        is_tesseract = "tesseract" in str(args).lower()
+
+    proc = _original_popen(args, *pargs, **kwargs)
+
+    if is_tesseract:
+        with _procs_lock:
+            # Clean up finished processes to avoid memory leaks
+            _active_procs[:] = [p for p in _active_procs if p.poll() is None]
+            _active_procs.append(proc)
+
+    return proc
+
+subprocess.Popen = _patched_popen
 
 try:
     from PIL import Image, ImageOps, ImageEnhance
     import pytesseract
     OCR_AVAILABLE = True
+    # Ensure pytesseract uses our patched Popen
+    if hasattr(pytesseract, "subprocess"):
+        pytesseract.subprocess.Popen = _patched_popen
+    if hasattr(pytesseract, "pytesseract") and hasattr(pytesseract.pytesseract, "subprocess"):
+        pytesseract.pytesseract.subprocess.Popen = _patched_popen
 except ImportError:
     OCR_AVAILABLE = False
 
@@ -79,6 +111,7 @@ class OCRApp(tk.Tk):
         self._auto_rotate = tk.BooleanVar(value=True)
         self._running = False
         self._queue = queue.Queue()
+        self._skip_requested = False
 
         self._setup_tesseract()
         self._build_ui()
@@ -234,6 +267,20 @@ class OCRApp(tk.Tk):
             pady=4,
         )
         self._start_btn.pack(side="left")
+        self._skip_btn = tk.Button(
+            btn_frame,
+            text="Skip Image",
+            command=self._skip,
+            bg="#f9e2af",
+            fg="#1e1e2e",
+            activebackground="#f9e2af",
+            relief="flat",
+            font=("Segoe UI", 10, "bold"),
+            padx=18,
+            pady=4,
+            state="disabled",
+        )
+        self._skip_btn.pack(side="left", padx=(8, 0))
         tk.Button(
             btn_frame,
             text="Clear Log",
@@ -296,6 +343,7 @@ class OCRApp(tk.Tk):
                 elif kind == "done":
                     self._running = False
                     self._start_btn.configure(state="normal")
+                    self._skip_btn.configure(state="disabled")
                     self._status_var.set(msg["text"])
         except Exception:
             pass
@@ -330,7 +378,9 @@ class OCRApp(tk.Tk):
             return
 
         self._running = True
+        self._skip_requested = False
         self._start_btn.configure(state="disabled")
+        self._skip_btn.configure(state="normal")
         self._progress["value"] = 0
         threading.Thread(
             target=self._worker,
@@ -342,6 +392,27 @@ class OCRApp(tk.Tk):
             ),
             daemon=True,
         ).start()
+
+    def _skip(self):
+        if not self._running:
+            return
+
+        self._skip_requested = True
+        self._queue.put({
+            "kind": "log",
+            "text": ">> Skip button clicked. Interrupting current OCR process...",
+            "tag": "info",
+        })
+
+        # Terminate any active tesseract processes
+        with _procs_lock:
+            for proc in _active_procs:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            _active_procs.clear()
 
     def _worker(self, folder, lang, overwrite, auto_rotate):
         q = self._queue
@@ -363,6 +434,16 @@ class OCRApp(tk.Tk):
         ok_count = skip_count = err_count = 0
 
         for idx, img_path in enumerate(images, start=1):
+            if self._skip_requested:
+                self._skip_requested = False
+                q.put({
+                    "kind": "log",
+                    "text": f"  SKIP  {img_path.name} (skipped by user)",
+                    "tag": "skip",
+                })
+                skip_count += 1
+                continue
+
             md_path = img_path.with_suffix(".md")
             pct = int(idx / total * 100)
             q.put({"kind": "status", "text": f"[{idx}/{total}] Processing {img_path.name}…"})
@@ -379,8 +460,17 @@ class OCRApp(tk.Tk):
 
             try:
                 img = Image.open(img_path)
+                if self._skip_requested:
+                    raise RuntimeError("Skipped by user")
+
                 img = preprocess_image(img, auto_rotate=auto_rotate)
+                if self._skip_requested:
+                    raise RuntimeError("Skipped by user")
+
                 text = pytesseract.image_to_string(img, lang=lang)
+                if self._skip_requested:
+                    raise RuntimeError("Skipped by user")
+
                 text = text.strip()
 
                 md_content = (
@@ -397,12 +487,21 @@ class OCRApp(tk.Tk):
                 })
                 ok_count += 1
             except Exception as exc:
-                q.put({
-                    "kind": "log",
-                    "text": f"  ERR   {img_path.name}: {exc}",
-                    "tag": "err",
-                })
-                err_count += 1
+                if self._skip_requested:
+                    self._skip_requested = False
+                    q.put({
+                        "kind": "log",
+                        "text": f"  SKIP  {img_path.name} (skipped by user)",
+                        "tag": "skip",
+                    })
+                    skip_count += 1
+                else:
+                    q.put({
+                        "kind": "log",
+                        "text": f"  ERR   {img_path.name}: {exc}",
+                        "tag": "err",
+                    })
+                    err_count += 1
 
         summary = f"Done — {ok_count} extracted, {skip_count} skipped, {err_count} errors."
         q.put({"kind": "log", "text": "\n" + summary, "tag": "info"})
